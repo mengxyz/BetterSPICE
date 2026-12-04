@@ -1,0 +1,125 @@
+name: macOS Intel build
+
+on:
+  workflow_dispatch:
+    inputs:
+      full_installer:
+        description: Build the Full PKG using the model library from build-inputs
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      CI: 'true'
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - name: Verify native Intel runner
+        run: |
+          sw_vers
+          test "$(uname -m)" = x86_64
+          test "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" != 1
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Set up native Rust and WebAssembly
+        run: |
+          rustup default stable-x86_64-apple-darwin
+          rustup target add wasm32-unknown-unknown
+          rustc -vV | tee "$RUNNER_TEMP/rustc-version.txt"
+          grep -Fx 'host: x86_64-apple-darwin' "$RUNNER_TEMP/rustc-version.txt"
+          test "$(node -p process.arch)" = x64
+      - name: Cache Intel ngspice
+        id: ngspice
+        uses: actions/cache@v6
+        with:
+          path: vendor/ngspice/bin
+          key: ngspice-macos-15-x86_64-v1-${{ hashFiles('scripts/installer/build-ngspice-macos.sh') }}
+      - name: Build native ngspice
+        if: steps.ngspice.outputs.cache-hit != 'true'
+        run: bash scripts/installer/build-ngspice-macos.sh vendor/ngspice/bin 3
+      - name: Install UI dependencies
+        run: npm ci --prefix ui --no-audit --no-fund
+      - name: Build the Intel app and DMG
+        working-directory: src-tauri
+        run: |
+          mkdir -p ../target/update-stage
+          printf '{"repo":"%s","token":""}\n' "$GITHUB_REPOSITORY" > ../target/update-stage/update.json
+          # The bundle hook stages bspice using the Rust host triple and target/release.
+          ../ui/node_modules/.bin/tauri build --config tauri.bundle.json --config tauri.update.json
+      - name: Verify and stage the Intel packages
+        run: |
+          bundle=target/release/bundle
+          app="$bundle/macos/BetterSPICE.app"
+          resources="$app/Contents/Resources/vendor/ngspice/bin"
+          shopt -s failglob
+          for binary in "$app/Contents/MacOS/betterspice" "$app/Contents/MacOS/bspice" \
+            "$resources/libngspice.dylib" "$resources"/lib/ngspice/*.cm; do
+            test "$(lipo -archs "$binary")" = x86_64
+          done
+          codesign --verify --deep --strict --verbose=2 "$app"
+          "$app/Contents/MacOS/bspice" --version
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
+          basename="BetterSPICE-$version-macOS-x86_64"
+          printf 'PACKAGE_BASENAME=%s\nPACKAGE_VERSION=%s\n' "$basename" "$version" >> "$GITHUB_ENV"
+          mkdir -p dist
+          tar -czf "dist/$basename.app.tar.gz" -C "$bundle/macos" BetterSPICE.app
+          dmgs=("$bundle"/dmg/*.dmg)
+          test "${#dmgs[@]}" -eq 1
+          cp "${dmgs[0]}" "dist/$basename.dmg"
+          hdiutil verify "dist/$basename.dmg"
+      - name: Build and test the Full installer
+        if: inputs.full_installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          temp=$(mktemp -d "$RUNNER_TEMP/betterspice-full.XXXXXX")
+          gh release download build-inputs --repo "$GITHUB_REPOSITORY" \
+            --pattern BetterSPICE-Model-Library.zip --dir "$temp"
+          root="$temp/full"
+          library="$root/Library/Application Support/BetterSPICE"
+          mkdir -p "$root/Applications" "$library"
+          ditto target/release/bundle/macos/BetterSPICE.app "$root/Applications/BetterSPICE.app"
+          python3 - "$temp/BetterSPICE-Model-Library.zip" "$temp/models" <<'PY'
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              archive.extractall(sys.argv[2])
+          PY
+          mv "$temp/models/models" "$library/models"
+          chmod -R a+rX "$library"
+          pkgbuild --analyze --root "$root" "$temp/components.plist"
+          python3 - "$temp/components.plist" <<'PY'
+          import plistlib
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          components = plistlib.loads(path.read_bytes())
+          for component in components:
+              component["BundleIsRelocatable"] = False
+          path.write_bytes(plistlib.dumps(components))
+          PY
+          pkg="dist/$PACKAGE_BASENAME-Full.pkg"
+          pkgbuild --root "$root" --component-plist "$temp/components.plist" \
+            --identifier app.betterspice.full --version "$PACKAGE_VERSION" --install-location / "$pkg"
+          sudo installer -pkg "$pkg" -target /
+          node tools/qa/vendor-follower.cjs /Applications/BetterSPICE.app/Contents/MacOS/bspice | tee "$temp/vendor.txt"
+          grep -Fq 'RESULT V(OUT) final=1.0001127' "$temp/vendor.txt"
+      - name: Generate checksums
+        working-directory: dist
+        run: shasum -a 256 BetterSPICE-* > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: BetterSPICE-macOS-x86_64
+          path: dist/
+          if-no-files-found: error
